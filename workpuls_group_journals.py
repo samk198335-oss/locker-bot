@@ -1,7 +1,8 @@
 """Publish only new entries to administrator-bound Telegram journals."""
 import logging
+from datetime import date
 
-from telegram.error import TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 
 LOG = logging.getLogger(__name__)
 LABELS = {"drivers": "🚐 Журнал водіїв", "shift": "📋 Журнал зміни"}
@@ -41,31 +42,67 @@ async def bind(update, context, *, allowed, read, write):
     write(destinations)
 
 
-async def publish(bot, destinations, name, body):
+def _destination_args(destinations, name):
     target = destinations.get(name)
     if not isinstance(target, dict) or type(target.get("chat_id")) is not int or target["chat_id"] >= 0:
-        return False
-    args = {"chat_id": target["chat_id"], "text": body[:3800],
-            "disable_notification": True, "disable_web_page_preview": True}
+        return None
+    args = {"chat_id": target["chat_id"], "disable_notification": True}
     thread = target.get("message_thread_id")
     if type(thread) is int and thread > 0:
         args["message_thread_id"] = thread
+    return args
+
+
+async def publish(bot, destinations, name, body):
+    args = _destination_args(destinations, name)
+    if args is None:
+        return False
     try:
-        await bot.send_message(**args)
+        await bot.send_message(**args, text=body[:3800], disable_web_page_preview=True)
     except TelegramError:
         LOG.warning("WorkPuls: delivery to the configured %s journal failed", name)
         return False
     return True
 
 
+async def publish_trip(bot, destinations, item, clean):
+    """Return photo, text, failed or uncertain; never send a photo to shift."""
+    args = _destination_args(destinations, "drivers")
+    if args is None:
+        return "failed"
+    caption = trip_entry(item, clean)
+    photo = item.get("photo_file_id")
+    if isinstance(photo, str) and photo.strip():
+        try:
+            await bot.send_photo(**args, photo=photo, caption=caption)
+            return "photo"
+        except (BadRequest, Forbidden):
+            LOG.warning("WorkPuls: odometer photo rejected by the drivers journal")
+        except TelegramError:
+            LOG.warning("WorkPuls: odometer photo delivery could not be confirmed")
+            return "uncertain"  # A timeout can be an accepted upload.
+    posted = await publish(bot, destinations, "drivers", caption + "\n⚠️ Фото не прикріплено.")
+    return "text" if posted else "failed"
+
+
+def _short(value, size):
+    value = " ".join(str(value).split())
+    return value if len(value) <= size else value[:size - 1] + "…"
+
+
 def trip_entry(item, clean):
     distance = item["end_km"] - item["start_km"]
-    return (f"🚐 Рейс · {item['date']}\n"
-            f"Водій: {item['driver']}\n"
-            f"Авто: {clean(item['plate'])} · {clean(item['vehicle'])}\n"
-            f"Маршрут: {item['route']}\n"
-            f"Рейсів: {item['trip_count']} · {distance} км "
-            f"({item['start_km']} → {item['end_km']})")
+    day = str(item["date"])
+    try:
+        day = date.fromisoformat(day).strftime("%d.%m.%Y")
+    except ValueError:
+        day = _short(day, 24)
+    return (f"🚐 Рейс · {day}\n"
+            f"Водій: {_short(item['driver'], 84)}\n"
+            f"Авто: {_short(clean(item['plate']), 26)} · {_short(clean(item['vehicle']), 65)}\n"
+            f"Одометр: {item['start_km']} → {item['end_km']} км\n"
+            f"Пробіг: {distance} км · Рейсів: {item['trip_count']}\n"
+            f"Маршрут: {_short(item['route'], 210)}")
 
 
 def dayoff_entry(item, dates, status):

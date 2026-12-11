@@ -7,7 +7,7 @@ import json
 import re
 from collections import defaultdict
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -128,7 +128,7 @@ def upcoming_month_choices(today=None, count=6):
     return choices
 
 
-def read_month(path, month, *, allowed_uid=None, lock=None, clean_text=None):
+def read_month(path, month, *, allowed_uid=None, lock=None, clean_text=None, resolve_name=None):
     """Return exact-date rows plus skipped count; never expose other drivers' rows."""
     validate_month(month)
     trips, skipped = [], 0
@@ -175,6 +175,9 @@ def read_month(path, month, *, allowed_uid=None, lock=None, clean_text=None):
                     ))
                 except ValueError:
                     skipped += 1
+    if resolve_name is not None:
+        names = {uid: resolve_name(uid) for uid in {t.uid for t in trips}}
+        trips = [replace(t, driver=names[t.uid]) if names[t.uid] else t for t in trips]
     trips.sort(key=lambda t: (t.day, t.uid, t.start, t.end))
     return trips, skipped
 
@@ -301,7 +304,7 @@ def workbook_file(month, trips, language="uk"):
 
 
 async def send_trip_report(update, context, *, path, language, is_admin, is_driver,
-                           action="command", lock=None, clean_text=None):
+                           action="command", lock=None, clean_text=None, resolve_name=None):
     """Expose the existing journal privately; check permissions again on callbacks."""
     strings = STRINGS.get(language, STRINGS["uk"])
     query = update.callback_query if action == "callback" else None
@@ -339,7 +342,7 @@ async def send_trip_report(update, context, *, path, language, is_admin, is_driv
 
     try:
         trips, skipped = read_month(path, month, allowed_uid=None if is_admin else user.id,
-                                    lock=lock, clean_text=clean_text)
+                                    lock=lock, clean_text=clean_text, resolve_name=resolve_name)
     except OSError:
         return await message.reply_text(strings["error"])
     records, runs, km = trip_total(trips)

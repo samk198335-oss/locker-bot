@@ -143,7 +143,13 @@ def decision_row(item):
             InlineKeyboardButton("❌ Відхилити", callback_data=f"wpdo:deny:{key}")]
 
 
-def admin_page(journal, view="pending", page=0):
+def _admin_name(item, resolve_name=None):
+    verified = resolve_name(item.get("user_id")) if resolve_name else ""
+    name = " ".join(str(verified or item.get("name") or "—").split())[:100]
+    return (name, bool(verified))
+
+
+def admin_page(journal, view="pending", page=0, *, resolve_name=None):
     items = journal.list(pending_only=(view == "pending"))
     page = min(max(page, 0), max(0, (len(items) - 1) // PAGE))
     controls = [[InlineKeyboardButton("Очікують", callback_data="wpdo:pending:0"),
@@ -151,7 +157,8 @@ def admin_page(journal, view="pending", page=0):
     title = "Заявки на вихідні · " + ("очікують рішення" if view == "pending" else "усі заявки")
     lines = [f"📋 {title} ({len(items)})"]
     for i, item in enumerate(items[page * PAGE:(page + 1) * PAGE], page * PAGE + 1):
-        name = " ".join(str(item.get("name") or "—").split())[:80]
+        name, verified = _admin_name(item, resolve_name)
+        name = name[:80] + (" (Telegram)" if resolve_name and not verified else "")
         lines.append(f"{i}. {name} · {display_date(item)} · {STATUS[item['status']][0]}")
         if item["status"] == "pending":
             controls.append([InlineKeyboardButton(f"№{i} · {name[:32]}",
@@ -168,23 +175,28 @@ def admin_page(journal, view="pending", page=0):
     return "\n".join(lines), InlineKeyboardMarkup(controls)
 
 
-def admin_detail(item):
-    name = " ".join(str(item.get("name") or "—").split())[:100]
+def admin_detail(item, resolve_name=None):
+    name, verified = _admin_name(item, resolve_name)
+    if resolve_name and not verified:
+        uid = item.get("user_id")
+        name += " (Telegram, не прив’язано)"
+        if type(uid) is int and uid > 0:
+            name += f"\nTelegram ID: {uid}\nПрив’язка після перевірки: /linkemployee {uid} SAP"
     return (f"🗓 Заявка на вихідні\n{name}\n{display_date(item)}\n"
             f"Створено: {str(item.get('created_at') or '—')[:16]}\n"
             f"Статус: {STATUS[item['status']][0]}")
 
 
-async def notify_admins(bot, admins, item):
+async def notify_admins(bot, admins, item, *, resolve_name=None):
     for uid in admins:
         try:
-            await bot.send_message(uid, admin_detail(item),
+            await bot.send_message(uid, admin_detail(item, resolve_name),
                                    reply_markup=InlineKeyboardMarkup([decision_row(item)]))
         except TelegramError:
             LOG.warning("WorkPuls day-off admin notification failed")
 
 
-async def admin_callback(update, context, *, journal, authorized, on_decision=None):
+async def admin_callback(update, context, *, journal, authorized, on_decision=None, resolve_name=None):
     query = update.callback_query
     if not query:
         return
@@ -196,7 +208,7 @@ async def admin_callback(update, context, *, journal, authorized, on_decision=No
     _, action, key = data
     if action in ("pending", "all") and re.fullmatch(r"[0-9]{1,6}", key):
         await query.answer()
-        body, markup = admin_page(journal, action, int(key))
+        body, markup = admin_page(journal, action, int(key), resolve_name=resolve_name)
     elif action in ("show", "approve", "deny") and re.fullmatch(r"[a-f0-9]{20}", key):
         if action == "show":
             item = next((r for r in journal.list() if r["request_id"] == key), None)
@@ -208,7 +220,7 @@ async def admin_callback(update, context, *, journal, authorized, on_decision=No
         if not item:
             return await query.answer("Запис не знайдено.", show_alert=True)
         await query.answer()
-        body = admin_detail(item)
+        body = admin_detail(item, resolve_name)
         rows = [decision_row(item)] if item["status"] == "pending" else []
         rows.append([InlineKeyboardButton("‹ Журнал", callback_data="wpdo:pending:0")])
         markup = InlineKeyboardMarkup(rows)

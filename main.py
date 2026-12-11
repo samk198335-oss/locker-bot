@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-BOT_BUILD = "2026-12-11-workpuls-driver-excel-v31"
+BOT_BUILD = "2026-12-11-workpuls-identity-v33"
 import os
 import csv
 import re
@@ -17,6 +17,7 @@ import requests
 import workpuls_days_off as days_off
 import workpuls_driver_journal as driver_journal
 import workpuls_group_journals as group_journals
+import workpuls_identity as employee_identity
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, Document, InputFile, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove, BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats
 from telegram.ext import (
     ApplicationBuilder,
@@ -4018,6 +4019,7 @@ from telegram import InlineKeyboardMarkup, InlineKeyboardButton
 ROLE_FILE = os.path.join(DATA_DIR, "workpuls_drivers.json")
 SAP_ROLE_FILE = os.path.join(DATA_DIR, "workpuls_driver_sap_roles.json")
 REQUESTS_FILE = os.path.join(DATA_DIR, "workpuls_requests.jsonl")
+EMPLOYEE_LINKS_FILE = os.path.join(DATA_DIR, "workpuls_employee_links.json")
 JOURNAL_DESTINATIONS_FILE = os.path.join(DATA_DIR, "workpuls_journal_destinations.json")
 DAYOFF_JOURNAL = days_off.Journal(REQUESTS_FILE, WRITE_LOCK)
 TRIPS_FILE = os.path.join(DATA_DIR, "workpuls_trips.jsonl")
@@ -4196,11 +4198,22 @@ async def driver_photo(update, context):
         context.user_data.pop("wp_trip", None)
         return await update.effective_message.reply_text('\u0417\u0430\u043f\u0438\u0441 \u043d\u0435\u043f\u043e\u0432\u043d\u0438\u0439. \u041f\u043e\u0447\u043d\u0456\u0442\u044c \u043f\u043e\u0457\u0437\u0434\u043a\u0443 \u0437\u0430\u043d\u043e\u0432\u043e / Incomplete trip / Viaje incompleto.', reply_markup=_driver_kb(context, update))
     item.update(photo_file_id=update.effective_message.photo[-1].file_id,
-                user_id=update.effective_user.id, driver=update.effective_user.full_name,
+                user_id=update.effective_user.id, driver=_journal_name(update.effective_user.id, update.effective_user.full_name),
                 created_at=datetime.now().isoformat(timespec="seconds"))
     _append_jsonl(TRIPS_FILE, item)
-    published = await _publish_journal(context, "drivers", group_journals.trip_entry(item, _vehicle_display_text))
-    if not published:
+    delivery = await group_journals.publish_trip(
+        context.bot, _journal_destinations(), item, _vehicle_display_text)
+    if delivery == "text":
+        await update.effective_message.reply_text(_t(context, update,
+            "Рейс опубліковано в групі водіїв без фото. Фото збережено в боті.",
+            "Trip posted to the drivers' group without the photo. The photo is saved in the bot.",
+            "El viaje se publicó en el grupo de conductores sin la foto. La foto está guardada en el bot."))
+    elif delivery == "uncertain":
+        await update.effective_message.reply_text(_t(context, update,
+            "Рейс і фото збережено. Не вдалося підтвердити, чи запис з’явився в групі водіїв.",
+            "Trip and photo saved. Posting to the drivers' group could not be confirmed.",
+            "El viaje y la foto se guardaron. No se pudo confirmar la publicación en el grupo."))
+    elif delivery == "failed":
         await update.effective_message.reply_text(_t(context, update,
             "Рейс збережено, але в групу водіїв його не опубліковано.",
             "Trip saved, but not posted to the driver group.",
@@ -4346,7 +4359,8 @@ async def _trip_report(update, context, action):
     return await driver_journal.send_trip_report(
         update, context, path=TRIPS_FILE, language=_lang(context, update),
         is_admin=is_admin(update), is_driver=is_driver(update, context),
-        action=action, lock=WRITE_LOCK, clean_text=_vehicle_display_text)
+        action=action, lock=WRITE_LOCK, clean_text=_vehicle_display_text,
+        resolve_name=_verified_employee_name)
 
 
 async def cmd_driverreport(update, context):
@@ -4374,23 +4388,55 @@ def _employee_by_sap(sap):
     matches=[e for e in read_employees() if normalize_text(e.get("sap",""))==sap]
     return matches[0] if len(matches)==1 else None
 
+def _verified_employee_name(uid):
+    try:
+        # Never use the SAP that a user entered to view a personal card.
+        sap = employee_identity.read_links(EMPLOYEE_LINKS_FILE).get(str(uid))
+        return employee_identity.db_name(_employee_by_sap(sap)) if sap else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def _journal_name(uid, fallback):
+    return _verified_employee_name(uid) or " ".join(str(fallback or "—").split())[:100]
+
+
+def _dayoff_for_group(item):
+    verified = _verified_employee_name(item.get("user_id"))
+    fallback = " ".join(str(item.get("name") or "—").split())[:100]
+    return dict(item, name=verified or f"{fallback} (Telegram, не прив’язано)")
+
+
+async def cmd_linkemployee(update, context):
+    return await employee_identity.manage(
+        update, context, is_admin=is_admin(update), path=EMPLOYEE_LINKS_FILE,
+        lock=WRITE_LOCK, write=_write_json, lookup=_employee_by_sap)
+
+
+async def cmd_unlinkemployee(update, context):
+    return await employee_identity.manage(
+        update, context, is_admin=is_admin(update), path=EMPLOYEE_LINKS_FILE,
+        lock=WRITE_LOCK, write=_write_json, lookup=_employee_by_sap, unlink=True)
+
+
 def _personal_sap(context): return context.user_data.get("wp_sap")
 
 async def cmd_dayoff_journal(update, context):
     if not update.effective_chat or update.effective_chat.type != "private" or not is_admin(update):
         return
     context.user_data.pop("wp_mode", None)
-    body, markup = days_off.admin_page(DAYOFF_JOURNAL)
+    body, markup = days_off.admin_page(DAYOFF_JOURNAL, resolve_name=_verified_employee_name)
     await update.effective_message.reply_text(body, reply_markup=markup)
 
 
 async def dayoff_journal_callback(update, context):
     async def publish_decision(item):
         await _publish_journal(context, "shift", group_journals.dayoff_entry(
-            item, days_off.group_date(item), days_off.STATUS[item["status"]][0]))
+            _dayoff_for_group(item), days_off.group_date(item), days_off.STATUS[item["status"]][0]))
 
     await days_off.admin_callback(update, context, journal=DAYOFF_JOURNAL,
-                                  authorized=is_admin(update), on_decision=publish_decision)
+                                  authorized=is_admin(update), on_decision=publish_decision,
+                                  resolve_name=_verified_employee_name)
 
 
 async def employee_private_access(update,context):
@@ -4491,10 +4537,10 @@ async def employee_private_access(update,context):
             return await message.reply_text(_t(context, update, "До 500 символів.", "Up to 500 characters.", "Hasta 500 caracteres."))
         employee = update.effective_user
         item = {"type": "shift_note", "created_at": datetime.now(days_off.WARSAW).isoformat(timespec="seconds"),
-                "user_id": employee.id, "name": employee.full_name, "text": text}
+                "user_id": employee.id, "name": _journal_name(employee.id, employee.full_name), "text": text}
         _append_jsonl(REQUESTS_FILE, item)
         await _employee_home(update, context)
-        posted = await _publish_journal(context, "shift", f"📝 Примітка до зміни · {item['name']}\n{text}")
+        posted = await _publish_journal(context, "shift", f"📝 Примітка до зміни · {_dayoff_for_group(item)['name']}\n{text}")
         return await message.reply_text(_t(context, update,
             "✅ Примітку опубліковано." if posted else "Примітку збережено, але в журнал зміни не опубліковано.",
             "✅ Note posted." if posted else "Note saved, but not posted to the shift journal.",
@@ -4508,12 +4554,12 @@ async def employee_private_access(update,context):
                 "Use today or a future date as YYYY-MM-DD. For a range, the end cannot be before the start.",
                 "Usa la fecha de hoy o una futura en formato AAAA-MM-DD. La fecha final no puede ser anterior a la inicial."))
         employee = update.effective_user
-        item, created = DAYOFF_JOURNAL.submit(employee.id, employee.full_name, start, end, _lang(context, update))
+        item, created = DAYOFF_JOURNAL.submit(employee.id, _journal_name(employee.id, employee.full_name), start, end, _lang(context, update))
         await _employee_home(update, context)
         if created:
-            await days_off.notify_admins(context.bot, ADMIN_USER_IDS, item)
+            await days_off.notify_admins(context.bot, ADMIN_USER_IDS, item, resolve_name=_verified_employee_name)
             await _publish_journal(context, "shift", group_journals.dayoff_entry(
-                item, days_off.display_date(item), days_off.STATUS["pending"][0]))
+                _dayoff_for_group(item), days_off.display_date(item), days_off.STATUS["pending"][0]))
         return await message.reply_text(_t(context, update,
             "✅ Заявку збережено. Рішення з’явиться в «Мої заявки».",
             "✅ Request saved. See My requests for the decision.",
@@ -4523,7 +4569,7 @@ async def employee_private_access(update,context):
             "Ya hay una solicitud para estas fechas. Consulta Mis solicitudes."))
     if mode and mode.startswith("request_"):
         if not text: return
-        item={"created_at":datetime.now().isoformat(timespec="seconds"),"user_id":update.effective_user.id,"name":update.effective_user.full_name,"type":mode[8:],"text":text}
+        item={"created_at":datetime.now().isoformat(timespec="seconds"),"user_id":update.effective_user.id,"name":_journal_name(update.effective_user.id, update.effective_user.full_name),"type":mode[8:],"text":text}
         _append_jsonl(REQUESTS_FILE,item)
         delivered=0
         for admin_id in ADMIN_USER_IDS:
@@ -4597,7 +4643,10 @@ async def employee_private_access(update,context):
             return
         ud["wp_trip"]["end_km"]=end
         ud["wp_mode"]="trip_photo"
-        await message.reply_text(_t(context,update,'\u041d\u0430\u0434\u0456\u0448\u043b\u0456\u0442\u044c \u0444\u043e\u0442\u043e \u043e\u0434\u043e\u043c\u0435\u0442\u0440\u0430 \u0434\u043b\u044f \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u043d\u044f \u0437\u0430\u043f\u0438\u0441\u0443.',"Send an odometer photo to save the entry.",'Env\xede una foto del od\xf3metro para guardar el registro.'))
+        await message.reply_text(_t(context, update,
+            "Надішліть фото одометра без сторонніх документів чи людей. Фото з рейсом буде опубліковане в журналі водіїв, якщо його підключено.",
+            "Send a photo of the odometer only. The photo and trip will appear in the drivers' journal if it is connected.",
+            "Envía una foto solo del odómetro. La foto y el viaje se publicarán en el registro de conductores si está conectado."))
         return
     await _employee_home(update,context)
 
@@ -4677,6 +4726,8 @@ def main():
     app.add_handler(CommandHandler("language", cmd_language))
     app.add_handler(CommandHandler("menu", safe_start))
     app.add_handler(CommandHandler("myid", cmd_myid))
+    app.add_handler(CommandHandler("linkemployee", cmd_linkemployee))
+    app.add_handler(CommandHandler("unlinkemployee", cmd_unlinkemployee))
     app.add_handler(CommandHandler("version", cmd_version))
     app.add_handler(CommandHandler("resetkeyboard", cmd_resetkeyboard))
     app.add_handler(CommandHandler("driver", cmd_driver_admin))

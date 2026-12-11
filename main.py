@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-BOT_BUILD = "2026-12-07-workpuls-group-journals-v30"
+BOT_BUILD = "2026-12-11-workpuls-driver-excel-v31"
 import os
 import csv
 import re

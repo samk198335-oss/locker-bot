@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-BOT_BUILD = "2026-11-22-driver-menu-v28"
+BOT_BUILD = "2026-12-07-workpuls-group-journals-v30"
 import os
 import csv
 import re
@@ -14,6 +14,9 @@ import io
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 import requests
+import workpuls_days_off as days_off
+import workpuls_driver_journal as driver_journal
+import workpuls_group_journals as group_journals
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, Document, InputFile, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove, BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats
 from telegram.ext import (
     ApplicationBuilder,
@@ -4015,6 +4018,8 @@ from telegram import InlineKeyboardMarkup, InlineKeyboardButton
 ROLE_FILE = os.path.join(DATA_DIR, "workpuls_drivers.json")
 SAP_ROLE_FILE = os.path.join(DATA_DIR, "workpuls_driver_sap_roles.json")
 REQUESTS_FILE = os.path.join(DATA_DIR, "workpuls_requests.jsonl")
+JOURNAL_DESTINATIONS_FILE = os.path.join(DATA_DIR, "workpuls_journal_destinations.json")
+DAYOFF_JOURNAL = days_off.Journal(REQUESTS_FILE, WRITE_LOCK)
 TRIPS_FILE = os.path.join(DATA_DIR, "workpuls_trips.jsonl")
 VEHICLES_FILE = os.path.join(DATA_DIR, "workpuls_vehicles.json")
 LANG_FILE = os.path.join(DATA_DIR, "workpuls_languages.json")
@@ -4078,6 +4083,10 @@ LABELS = {
  "complaint": ("\U0001f4e8 \u0421\u043a\u0430\u0440\u0433\u0430", "\U0001f4e8 Complaint", "\U0001f4e8 Queja"),
  "suggestion": ("\U0001f4a1 \u041f\u0440\u043e\u043f\u043e\u0437\u0438\u0446\u0456\u044f", "\U0001f4a1 Suggestion", "\U0001f4a1 Sugerencia"),
  "dayoff": ("\U0001f5d3 \u0417\u0430\u043f\u0438\u0442 \u0432\u0438\u0445\u0456\u0434\u043d\u043e\u0433\u043e", "\U0001f5d3 Day off request", "\U0001f5d3 Solicitar d\u00eda libre"),
+ "driverreport": driver_journal.LABELS,
+ "shift_note": ("📝 Примітка до зміни", "📝 Shift note", "📝 Nota del turno"),
+ "dayoff_history": ("📋 Мої заявки", "📋 My requests", "📋 Mis solicitudes"),
+ "dayoff_admin": ("📋 Журнал вихідних", "📋 Day-off journal", "📋 Registro de días libres"),
  "language": ("\U0001f310 \u041c\u043e\u0432\u0430 / Language / Idioma",)*3,
  "driver": ("\U0001f697 \u0412\u043e\u0434\u0456\u0439", "\U0001f697 Driver", "\U0001f697 Conductor"),
  "trip": ("\u2795 \u0417\u0430\u043f\u0438\u0441\u0430\u0442\u0438 \u043f\u043e\u0457\u0437\u0434\u043a\u0443", "\u2795 Record trip", "\u2795 Registrar viaje"),
@@ -4109,16 +4118,16 @@ def _action(text):
 
 def _employee_kb(context, driver=False, admin=False, update=None):
     def l(k): return _label(k,context,update)
-    rows=[[l("card"),l("performance")],[l("dayoff")],
-          [l("complaint"),l("suggestion")]]
+    rows=[[l("card"),l("performance")],[l("dayoff"), l("dayoff_history")],
+          [l("shift_note")], [l("complaint"),l("suggestion")]]
     if driver: rows.append([l("driver")])
-    if admin: rows.append([l("admin")])
+    if admin: rows.append([l("admin"), l("dayoff_admin")])
     rows.append([l("language")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 def _driver_kb(context, update=None):
     def l(k): return _label(k,context,update)
-    return ReplyKeyboardMarkup([[l("trip"),l("trips")],[l("vehicle")],[l("employee")],[l("language")]],resize_keyboard=True)
+    return ReplyKeyboardMarkup([[l("trip"),l("trips")],[l("driverreport")],[l("vehicle")],[l("employee")],[l("language")]],resize_keyboard=True)
 
 def _vehicles():
     return _read_json(VEHICLES_FILE, {})
@@ -4160,6 +4169,20 @@ def _vehicle_choices(context, update):
     choices = [f"{_vehicle_display_text(v['plate'])} | {_vehicle_display_text(v['model'])}" for v in vs]
     return ReplyKeyboardMarkup([[c] for c in choices] + [['\u2795 NEW / \u041d\u041e\u0412\u0415 / NUEVO'], [_label("cancel", context, update)]], resize_keyboard=True)
 
+def _journal_destinations():
+    return _read_json(JOURNAL_DESTINATIONS_FILE, {})
+
+
+async def cmd_bindjournal(update, context):
+    return await group_journals.bind(
+        update, context, allowed=is_admin(update), read=_journal_destinations,
+        write=lambda data: _write_json(JOURNAL_DESTINATIONS_FILE, data))
+
+
+async def _publish_journal(context, journal, body):
+    return await group_journals.publish(context.bot, _journal_destinations(), journal, body)
+
+
 async def driver_photo(update, context):
     if update.effective_chat.type != "private" or not (is_driver(update, context) or is_admin(update)):
         return
@@ -4176,6 +4199,12 @@ async def driver_photo(update, context):
                 user_id=update.effective_user.id, driver=update.effective_user.full_name,
                 created_at=datetime.now().isoformat(timespec="seconds"))
     _append_jsonl(TRIPS_FILE, item)
+    published = await _publish_journal(context, "drivers", group_journals.trip_entry(item, _vehicle_display_text))
+    if not published:
+        await update.effective_message.reply_text(_t(context, update,
+            "Рейс збережено, але в групу водіїв його не опубліковано.",
+            "Trip saved, but not posted to the driver group.",
+            "Viaje guardado, pero no publicado en el grupo de conductores."))
     context.user_data.pop("wp_trip", None)
     context.user_data.pop("wp_mode", None)
     await update.effective_message.reply_text(_t(context,update,'\u2705 \u0417\u0430\u043f\u0438\u0441 \u0456 \u0444\u043e\u0442\u043e \u0437\u0431\u0435\u0440\u0435\u0436\u0435\u043d\u043e.','\u2705 Entry and photo saved.','\u2705 Registro y foto guardados.'), reply_markup=_driver_kb(context,update))
@@ -4267,13 +4296,16 @@ async def _language_prompt(update, context):
 async def _private_home(update, context):
     if is_admin(update):
         context.user_data.pop("wp_mode", None)
+        context.user_data.pop("wp_trip", None)
+        reset_state(context)
+        set_menu(context, "main")
         await update.effective_message.reply_text(
             _tr(context, "\U0001f6e0 \u0410\u0434\u043c\u0456\u043d\u0456\u0441\u0442\u0440\u0430\u0442\u0438\u0432\u043d\u0435 \u043c\u0435\u043d\u044e WorkPuls. /employee \u2014 \u043e\u0441\u043e\u0431\u0438\u0441\u0442\u0435 \u043c\u0435\u043d\u044e.",
                 "\U0001f6e0 WorkPuls admin menu. /employee \u2014 personal menu.",
                 "\U0001f6e0 Men\u00fa de administraci\u00f3n WorkPuls. /employee \u2014 men\u00fa personal.",
                 update),
             reply_markup=ReplyKeyboardMarkup(
-                list(MAIN_KB.keyboard) + [[_label("driver", context, update)]],
+                list(MAIN_KB.keyboard) + [[_label("driver", context, update), _label("dayoff_admin", context, update)]],
                 resize_keyboard=True, is_persistent=True
             )
         )
@@ -4310,43 +4342,20 @@ async def cmd_driver_admin(update,context):
     _save_driver_ids(ids)
     await update.message.reply_text(f"\u0412\u043e\u0434\u0456\u0439 {uid}: {'\u0434\u043e\u0434\u0430\u043d\u043e' if args[0]=='add' else '\u0432\u0438\u0434\u0430\u043b\u0435\u043d\u043e'}.")
 
-async def cmd_driverreport(update,context):
-    if update.effective_chat.type!="private" or not is_admin(update): return
-    month=context.args[0] if context.args else datetime.now().strftime("%Y-%m")
-    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])",month):
-        await update.message.reply_text("\u0424\u043e\u0440\u043c\u0430\u0442: /driverreport 2026-11")
-        return
-    try:
-        with open(TRIPS_FILE,encoding="utf-8") as f:
-            rows=[json.loads(line) for line in f if line.strip()]
-    except FileNotFoundError: rows=[]
-    except (ValueError,TypeError):
-        await update.message.reply_text("\u041f\u043e\u043c\u0438\u043b\u043a\u0430 \u0447\u0438\u0442\u0430\u043d\u043d\u044f \u0436\u0443\u0440\u043d\u0430\u043b\u0443 \u043f\u043e\u0457\u0437\u0434\u043e\u043a.")
-        return
-    rows=[r for r in rows if isinstance(r,dict) and str(r.get("date","")).startswith(month)]
-    if not rows:
-        await update.message.reply_text("\u041f\u043e\u0457\u0437\u0434\u043e\u043a \u0437\u0430 \u0446\u0435\u0439 \u043c\u0456\u0441\u044f\u0446\u044c \u043d\u0435\u043c\u0430\u0454.")
-        return
-    output=io.StringIO(); writer=csv.writer(output)
-    writer.writerow(["Date","Telegram ID","Driver","Vehicle","Route","Start km","End km","Distance km","Plate","Runs","Private carrier","Odometer photo file ID"])
-    for r in sorted(rows,key=lambda x:(x.get("user_id",0),x.get("date",""))):
-        writer.writerow([r.get("date"),r.get("user_id"),r.get("driver"),r.get("vehicle"),r.get("route"),r.get("start_km"),r.get("end_km"),int(r.get("end_km",0))-int(r.get("start_km",0)),r.get("plate",""),r.get("trip_count",1),r.get("private_carrier",False),r.get("photo_file_id","")])
-    data=io.BytesIO(("\ufeff"+output.getvalue()).encode("utf-8"))
-    data.name=f"workpuls_drivers_{month}.csv"
-    await update.message.reply_document(document=data,filename=data.name)
-    totals={}
-    for r in rows:
-        key=(r.get("user_id"),r.get("driver"),r.get("plate",r.get("vehicle","")),bool(r.get("private_carrier",False)))
-        t=totals.setdefault(key,{"records":0,"runs":0,"km":0})
-        t["records"]+=1;t["runs"]+=int(r.get("trip_count",1) or 1)
-        t["km"]+=int(r.get("end_km",0))-int(r.get("start_km",0))
-    summary=io.StringIO();w=csv.writer(summary)
-    w.writerow(["Telegram ID","Driver","Plate / vehicle","Private carrier","Daily records","Runs","Distance km"])
-    for key,t in sorted(totals.items(),key=lambda x:(str(x[0][1]),str(x[0][2]))):
-        w.writerow([*key,t["records"],t["runs"],t["km"]])
-    result=io.BytesIO(("\ufeff"+summary.getvalue()).encode("utf-8"))
-    result.name=f"workpuls_drivers_summary_{month}.csv"
-    await update.message.reply_document(document=result,filename=result.name)
+async def _trip_report(update, context, action):
+    return await driver_journal.send_trip_report(
+        update, context, path=TRIPS_FILE, language=_lang(context, update),
+        is_admin=is_admin(update), is_driver=is_driver(update, context),
+        action=action, lock=WRITE_LOCK, clean_text=_vehicle_display_text)
+
+
+async def cmd_driverreport(update, context):
+    return await _trip_report(update, context, "command")
+
+
+async def trip_report_callback(update, context):
+    return await _trip_report(update, context, "callback")
+
 
 async def cmd_version(update,context):
     if update.effective_chat.type=="private":
@@ -4367,6 +4376,23 @@ def _employee_by_sap(sap):
 
 def _personal_sap(context): return context.user_data.get("wp_sap")
 
+async def cmd_dayoff_journal(update, context):
+    if not update.effective_chat or update.effective_chat.type != "private" or not is_admin(update):
+        return
+    context.user_data.pop("wp_mode", None)
+    body, markup = days_off.admin_page(DAYOFF_JOURNAL)
+    await update.effective_message.reply_text(body, reply_markup=markup)
+
+
+async def dayoff_journal_callback(update, context):
+    async def publish_decision(item):
+        await _publish_journal(context, "shift", group_journals.dayoff_entry(
+            item, days_off.group_date(item), days_off.STATUS[item["status"]][0]))
+
+    await days_off.admin_callback(update, context, journal=DAYOFF_JOURNAL,
+                                  authorized=is_admin(update), on_decision=publish_decision)
+
+
 async def employee_private_access(update,context):
     message=update.effective_message
     text=(message.text or "").strip()
@@ -4386,9 +4412,29 @@ async def employee_private_access(update,context):
         return await _private_home(update,context)
     if action=="employee": return await _employee_home(update,context)
     if action=="admin" and is_admin(update):
-        ud.pop("wp_mode",None)
-        await message.reply_text("\U0001f6e0 \u0410\u0434\u043c\u0456\u043d\u0456\u0441\u0442\u0440\u0430\u0442\u0438\u0432\u043d\u0435 \u043c\u0435\u043d\u044e",reply_markup=MAIN_KB)
-        return
+        return await _private_home(update, context)
+    if action=="driverreport":
+        return await _trip_report(update, context, "menu")
+    if action=="dayoff_admin":
+        return await cmd_dayoff_journal(update, context)
+    if action=="dayoff_history":
+        ud.pop("wp_mode", None)
+        return await message.reply_text(days_off.employee_history(
+            DAYOFF_JOURNAL, update.effective_user.id, _lang(context, update)))
+    if action=="shift_note":
+        ud["wp_mode"]="shift_note"
+        return await message.reply_text(_t(context, update,
+            "Напиши коротку примітку. Бот опублікує її з твоїм іменем у журналі зміни. Не додавай медичні дані, документи чи контакти.",
+            "Write a short note. The bot will post it with your name in the shift journal. Do not include health, ID or contact details.",
+            "Escribe una nota breve. El bot publicará la nota con tu nombre en el registro del turno. No incluyas datos médicos, documentos ni contactos."),
+            reply_markup=ReplyKeyboardMarkup([[_label("cancel",context,update)]], resize_keyboard=True))
+    if action=="dayoff":
+        ud["wp_mode"]="dayoff_dates"
+        return await message.reply_text(_t(context, update,
+            "Введи дату або діапазон: 20.12.2026 або 20.12.2026 — 22.12.2026. У журналі зміни будуть твоє ім’я і дати, без причин.",
+            "Enter one date or a range: 2026-12-20 or 2026-12-20 — 2026-12-22.",
+            "Introduce una fecha o un intervalo: 2026-12-20 o 2026-12-20 — 2026-12-22."),
+            reply_markup=ReplyKeyboardMarkup([[_label("cancel",context,update)]], resize_keyboard=True))
     if action=="driver" and (is_driver(update, context) or is_admin(update)):
         ud.pop("wp_mode",None)
         await message.reply_text("\U0001f697 \u041c\u0435\u043d\u044e \u0432\u043e\u0434\u0456\u044f",reply_markup=_driver_kb(context,update))
@@ -4415,8 +4461,7 @@ async def employee_private_access(update,context):
         await message.reply_text("\u0414\u0430\u0442\u0430 \u043f\u043e\u0457\u0437\u0434\u043a\u0438 (\u0420\u0420\u0420\u0420-\u041c\u041c-\u0414\u0414):",reply_markup=ReplyKeyboardMarkup([[_label("cancel",context,update)]],resize_keyboard=True))
         return
     request_types={"complaint":("\u041d\u0430\u043f\u0438\u0448\u0456\u0442\u044c \u0441\u043a\u0430\u0440\u0433\u0443:","Write your complaint:","Escriba su queja:"),
-                   "suggestion":("\u041d\u0430\u043f\u0438\u0448\u0456\u0442\u044c \u043f\u0440\u043e\u043f\u043e\u0437\u0438\u0446\u0456\u044e:","Write your suggestion:","Escriba su sugerencia:"),
-                   "dayoff":("\u0412\u043a\u0430\u0436\u0456\u0442\u044c \u0434\u0430\u0442\u0443 \u0432\u0438\u0445\u0456\u0434\u043d\u043e\u0433\u043e (\u0420\u0420\u0420\u0420-\u041c\u041c-\u0414\u0414) \u0456 \u043f\u0440\u0438\u0447\u0438\u043d\u0443:","Enter day off (YYYY-MM-DD) and reason:","Indique fecha libre (AAAA-MM-DD) y motivo:")}
+                   "suggestion":("\u041d\u0430\u043f\u0438\u0448\u0456\u0442\u044c \u043f\u0440\u043e\u043f\u043e\u0437\u0438\u0446\u0456\u044e:","Write your suggestion:","Escriba su sugerencia:")}
     if action in request_types:
         ud["wp_mode"]="request_"+action
         await message.reply_text(_tr(context,*request_types[action],update=update),reply_markup=ReplyKeyboardMarkup([[_label("cancel",context,update)]],resize_keyboard=True))
@@ -4441,6 +4486,41 @@ async def employee_private_access(update,context):
         action=mode[4:]
         ud.pop("wp_mode",None)
         return await _show_personal(update,context,action,text)
+    if mode=="shift_note":
+        if not text or len(text) > 500:
+            return await message.reply_text(_t(context, update, "До 500 символів.", "Up to 500 characters.", "Hasta 500 caracteres."))
+        employee = update.effective_user
+        item = {"type": "shift_note", "created_at": datetime.now(days_off.WARSAW).isoformat(timespec="seconds"),
+                "user_id": employee.id, "name": employee.full_name, "text": text}
+        _append_jsonl(REQUESTS_FILE, item)
+        await _employee_home(update, context)
+        posted = await _publish_journal(context, "shift", f"📝 Примітка до зміни · {item['name']}\n{text}")
+        return await message.reply_text(_t(context, update,
+            "✅ Примітку опубліковано." if posted else "Примітку збережено, але в журнал зміни не опубліковано.",
+            "✅ Note posted." if posted else "Note saved, but not posted to the shift journal.",
+            "✅ Nota publicada." if posted else "Nota guardada, pero no publicada en el registro del turno."))
+    if mode=="dayoff_dates":
+        try:
+            start, end = days_off.parse_dates(text)
+        except ValueError:
+            return await message.reply_text(_t(context, update,
+                "Вкажи сьогоднішню або майбутню дату у форматі ДД.ММ.РРРР або РРРР-ММ-ДД. Для діапазону друга дата має бути не раніше першої.",
+                "Use today or a future date as YYYY-MM-DD. For a range, the end cannot be before the start.",
+                "Usa la fecha de hoy o una futura en formato AAAA-MM-DD. La fecha final no puede ser anterior a la inicial."))
+        employee = update.effective_user
+        item, created = DAYOFF_JOURNAL.submit(employee.id, employee.full_name, start, end, _lang(context, update))
+        await _employee_home(update, context)
+        if created:
+            await days_off.notify_admins(context.bot, ADMIN_USER_IDS, item)
+            await _publish_journal(context, "shift", group_journals.dayoff_entry(
+                item, days_off.display_date(item), days_off.STATUS["pending"][0]))
+        return await message.reply_text(_t(context, update,
+            "✅ Заявку збережено. Рішення з’явиться в «Мої заявки».",
+            "✅ Request saved. See My requests for the decision.",
+            "✅ Solicitud guardada. Consulta la decisión en Mis solicitudes.") if created else _t(context, update,
+            "На ці дати вже є заявка. Перевір «Мої заявки».",
+            "There is already a request for these dates. Check My requests.",
+            "Ya hay una solicitud para estas fechas. Consulta Mis solicitudes."))
     if mode and mode.startswith("request_"):
         if not text: return
         item={"created_at":datetime.now().isoformat(timespec="seconds"),"user_id":update.effective_user.id,"name":update.effective_user.full_name,"type":mode[8:],"text":text}
@@ -4544,6 +4624,17 @@ async def safe_text(update,context):
     if update.effective_chat.type!="private": return
     text=(update.effective_message.text or "").strip()
     ud=context.user_data
+    if is_admin(update) and text in (BTN_EMPLOYEE_MENU, BTN_WORK_MENU, BTN_BACK):
+        ud.pop("wp_mode", None)
+        ud.pop("wp_trip", None)
+        reset_state(context)
+        if text == BTN_EMPLOYEE_MENU:
+            set_menu(context, "employee")
+            return await show_employee_menu(update, context)
+        if text == BTN_WORK_MENU:
+            set_menu(context, "work")
+            return await show_work_menu(update, context)
+        return await _private_home(update, context)
     if ud.get("wp_mode") or _action(text) or text in ("\U0001f1fa\U0001f1e6 \u0423\u043a\u0440\u0430\u0457\u043d\u0441\u044c\u043a\u0430","\U0001f1ec\U0001f1e7 English","\U0001f1ea\U0001f1f8 Espa\u00f1ol"):
         return await employee_private_access(update,context)
     if is_admin(update): return await on_text(update,context)
@@ -4590,6 +4681,10 @@ def main():
     app.add_handler(CommandHandler("resetkeyboard", cmd_resetkeyboard))
     app.add_handler(CommandHandler("driver", cmd_driver_admin))
     app.add_handler(CommandHandler("driverreport", cmd_driverreport))
+    app.add_handler(CommandHandler("dayoffjournal", cmd_dayoff_journal))
+    app.add_handler(CommandHandler("bindjournal", cmd_bindjournal))
+    app.add_handler(CallbackQueryHandler(trip_report_callback, pattern=driver_journal.CALLBACK_PATTERN))
+    app.add_handler(CallbackQueryHandler(dayoff_journal_callback, pattern=r"^wpdo:"))
     app.add_handler(CommandHandler("chatid", lambda u, c: guarded_admin(cmd_chatid, u, c)))
     app.add_handler(CommandHandler("paths", lambda u, c: guarded_admin(cmd_paths, u, c)))
     app.add_handler(CommandHandler("ocrtest", lambda u, c: guarded_admin(cmd_ocrtest, u, c)))

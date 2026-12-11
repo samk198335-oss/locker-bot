@@ -211,7 +211,7 @@ def trip_total(trips):
     return len(trips), sum(t.runs for t in trips), sum(t.km for t in trips)
 
 
-def summary_file(month, trips):
+def _summary_rows(trips):
     drivers, vehicles, pairs = defaultdict(list), defaultdict(list), defaultdict(list)
     names, labels = {}, {}
     for trip in trips:
@@ -230,11 +230,74 @@ def summary_file(month, trips):
     for uid, vehicle_key in sorted(pairs):
         rows.append(("DRIVER + VEHICLE", uid, names[uid], *labels[vehicle_key],
                      *trip_total(pairs[uid, vehicle_key])))
+    return rows
+
+
+def summary_file(month, trips):
     return _csv_file(
         f"workpuls_drivers_summary_{month}.csv",
         ("Scope", "Telegram ID", "Driver", "Plate", "Vehicle", "Private carrier",
-         "Entries", "Runs", "Distance km"), rows,
+         "Entries", "Runs", "Distance km"), _summary_rows(trips),
     )
+
+
+def workbook_file(month, trips, language="uk"):
+    from openpyxl import Workbook
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    validate_month(month)
+    labels = {
+        "uk": (("Рейси", "Підсумки"), ("Дата виїзду", "Водій", "Маршрут", "Км", "Рейсів", "Авто", "Номер авто", "Одометр: старт", "Одометр: фініш", "Приватний перевізник"),
+               ("Групування", "Водій", "Номер авто", "Авто", "Приватний перевізник", "Записів", "Рейсів", "Км"), ("Усього", "Водій", "Авто", "Водій + авто"), ("Так", "Ні")),
+        "en": (("Trips", "Totals"), ("Trip date", "Driver", "Route", "Km", "Runs", "Vehicle", "Plate", "Start odometer", "End odometer", "Private carrier"),
+               ("Scope", "Driver", "Plate", "Vehicle", "Private carrier", "Entries", "Runs", "Km"), ("Total", "Driver", "Vehicle", "Driver + vehicle"), ("Yes", "No")),
+        "es": (("Viajes", "Totales"), ("Fecha del viaje", "Conductor", "Ruta", "Km", "Viajes", "Vehículo", "Matrícula", "Odómetro inicial", "Odómetro final", "Transporte privado"),
+               ("Grupo", "Conductor", "Matrícula", "Vehículo", "Transporte privado", "Registros", "Viajes", "Km"), ("Total", "Conductor", "Vehículo", "Conductor + vehículo"), ("Sí", "No")),
+    }
+    tabs, detail_headers, totals_headers, scopes, answers = labels.get(language, labels["uk"])
+    scope_labels = dict(zip(("TOTAL", "DRIVER", "VEHICLE", "DRIVER + VEHICLE"), scopes))
+    book = Workbook()
+    detail = book.active
+    detail.title = tabs[0]
+    totals = book.create_sheet(tabs[1])
+
+    def row(sheet, values):
+        sheet.append([ILLEGAL_CHARACTERS_RE.sub("", v)[:32767] if isinstance(v, str) else v for v in values])
+        for cell, value in zip(sheet[sheet.max_row], values):
+            if isinstance(value, str):
+                cell.data_type = "s"  # All user-entered text is literal, never a formula.
+
+    def finish(sheet, widths, freeze):
+        sheet.freeze_panes = freeze
+        sheet.auto_filter.ref = sheet.dimensions
+        for index, width in enumerate(widths, 1):
+            sheet.column_dimensions[get_column_letter(index)].width = width
+        for cell in sheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="24455D")
+            cell.alignment = Alignment(wrap_text=True, vertical="center")
+        sheet.row_dimensions[1].height = 30
+
+    row(detail, detail_headers)
+    for t in trips:
+        row(detail, (t.day, t.driver, t.route, t.km, t.runs, t.vehicle, t.plate, t.start, t.end,
+                     answers[0 if t.private else 1]))
+        detail.cell(detail.max_row, 1).number_format = "dd.mm.yyyy"
+    finish(detail, (17, 23, 34, 9, 10, 22, 16, 17, 17, 22), "B2")
+
+    row(totals, totals_headers)
+    for scope, _, driver, plate, model, private, records, runs, km in _summary_rows(trips):
+        row(totals, (scope_labels[scope], driver, plate, model,
+                     answers[0 if private else 1] if isinstance(private, bool) else "",
+                     records, runs, km))
+    finish(totals, (23, 23, 16, 22, 22, 11, 10, 10), "A2")
+    result = io.BytesIO()
+    book.save(result)
+    result.seek(0)
+    result.name = f"workpuls_drivers_{month}.xlsx"
+    return result
 
 
 async def send_trip_report(update, context, *, path, language, is_admin, is_driver,
@@ -286,7 +349,6 @@ async def send_trip_report(update, context, *, path, language, is_admin, is_driv
         status += strings["skipped"].format(count=skipped)
     await message.reply_text(status)
     if trips:
-        detail = detail_file(month, trips)
-        summary = summary_file(month, trips)
-        await message.reply_document(document=detail, filename=detail.name, caption=strings["details"])
-        await message.reply_document(document=summary, filename=summary.name, caption=strings["totals"])
+        report = workbook_file(month, trips, language)
+        await message.reply_document(document=report, filename=report.name,
+                                     caption=f"{strings['details']} · {month} (Excel)")

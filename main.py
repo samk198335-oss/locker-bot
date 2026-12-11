@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-BOT_BUILD = "2026-12-11-workpuls-housing-v34"
+BOT_BUILD = "2026-12-11-workpuls-housing-menu-v35"
 import os
 import csv
 import re
@@ -2812,7 +2812,7 @@ def is_cancel(text):
     return safe_lower(text) in {safe_lower(BTN_CANCEL), "cancel", "\u0441\u043a\u0430\u0441\u0443\u0432\u0430\u0442\u0438"}
 
 async def show_main_menu(update, context, text="\u041e\u0431\u0435\u0440\u0438 \u0434\u0456\u044e \U0001f447"):
-    await update.message.reply_text(text, reply_markup=MAIN_KB)
+    await update.message.reply_text(text, reply_markup=_admin_main_kb(context, update))
 
 async def show_employee_menu(update, context, text="\u041c\u0435\u043d\u044e: \u041f\u0440\u0430\u0446\u0456\u0432\u043d\u0438\u043a \U0001f447"):
     await update.message.reply_text(text, reply_markup=EMPLOYEE_KB)
@@ -3705,7 +3705,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if is_btn(text, "Backup"):
         paths = await backup_everywhere(context, update.effective_chat.id, "manual")
-        await update.message.reply_text("\U0001f4be Backup \u0437\u0440\u043e\u0431\u043b\u0435\u043d\u043e:\n" + "\n".join(os.path.basename(p) for p in paths), reply_markup=MAIN_KB)
+        await update.message.reply_text("\U0001f4be Backup \u0437\u0440\u043e\u0431\u043b\u0435\u043d\u043e:\n" + "\n".join(os.path.basename(p) for p in paths), reply_markup=_admin_main_kb(context, update))
         return
 
     if is_btn(text, "Seed SAP"):
@@ -4131,6 +4131,7 @@ LABELS = {
  "driverreport": driver_journal.LABELS,
  "shift_note": ("📝 Примітка до зміни", "📝 Shift note", "📝 Nota del turno"),
  "dayoff_history": ("📋 Мої заявки", "📋 My requests", "📋 Mis solicitudes"),
+ "housing_report": ("🏠 Звіт про проживання", "🏠 Housing report", "🏠 Informe de alojamiento"),
  "dayoff_admin": ("📋 Журнал вихідних", "📋 Day-off journal", "📋 Registro de días libres"),
  "language": ("\U0001f310 \u041c\u043e\u0432\u0430 / Language / Idioma",)*3,
  "driver": ("\U0001f697 \u0412\u043e\u0434\u0456\u0439", "\U0001f697 Driver", "\U0001f697 Conductor"),
@@ -4160,6 +4161,17 @@ def _action(text):
     for key, values in LABELS.items():
         if text in values: return key
     return None
+
+def _admin_main_kb(context, update):
+    return ReplyKeyboardMarkup(
+        list(MAIN_KB.keyboard) + [
+            [_label("driver", context, update), _label("dayoff_admin", context, update)],
+            [_label("housing_report", context, update)],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
 
 def _employee_kb(context, driver=False, admin=False, update=None):
     def l(k): return _label(k,context,update)
@@ -4360,10 +4372,7 @@ async def _private_home(update, context):
                 "\U0001f6e0 WorkPuls admin menu. /employee \u2014 personal menu.",
                 "\U0001f6e0 Men\u00fa de administraci\u00f3n WorkPuls. /employee \u2014 men\u00fa personal.",
                 update),
-            reply_markup=ReplyKeyboardMarkup(
-                list(MAIN_KB.keyboard) + [[_label("driver", context, update), _label("dayoff_admin", context, update)]],
-                resize_keyboard=True, is_persistent=True
-            )
+            reply_markup=_admin_main_kb(context, update)
         )
     else:
         await _employee_home(update, context)
@@ -4511,6 +4520,8 @@ async def employee_private_access(update,context):
         return await _private_home(update, context)
     if action=="driverreport":
         return await _trip_report(update, context, "menu")
+    if action=="housing_report":
+        return await cmd_housing_report(update, context)
     if action=="dayoff_admin":
         return await cmd_dayoff_journal(update, context)
     if action=="dayoff_history":

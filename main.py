@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-BOT_BUILD = "2026-12-11-workpuls-identity-v33"
+BOT_BUILD = "2026-12-11-workpuls-housing-v34"
 import os
 import csv
 import re
@@ -18,6 +18,7 @@ import workpuls_days_off as days_off
 import workpuls_driver_journal as driver_journal
 import workpuls_group_journals as group_journals
 import workpuls_identity as employee_identity
+import workpuls_housing as housing
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, Document, InputFile, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove, BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats
 from telegram.ext import (
     ApplicationBuilder,
@@ -1632,7 +1633,18 @@ def shoe_display(e):
         return size
     return label
 
-def format_employee_card(emp, perf_rows):
+def _housing_label(emp):
+    try:
+        return housing.label(emp, housing.read(HOUSING_FILE))
+    except (OSError, ValueError):
+        return "Не вдалося прочитати"
+
+
+def _housing_button(sap, page):
+    return InlineKeyboardButton("🏠 Проживання", callback_data=f"emp:housing:{sap}:{page}")
+
+
+def format_employee_card(emp, perf_rows, *, include_housing=False):
     """Current-month average, one latest entry per employee/date/shift."""
     today = datetime.now().date()
     sap = normalize_text(emp.get("sap", ""))
@@ -1654,6 +1666,7 @@ def format_employee_card(emp, perf_rows):
                     if date.year == today.year and date.month == today.month]
     avg = sum(month_values) / len(month_values) if month_values else None
     month_label = UA_MONTHS[today.month].lower()
+    housing_line = f"🏠 Проживання: {_housing_label(emp)}\n" if include_housing else ""
 
     return (
         "\U0001f464 \u041a\u0430\u0440\u0442\u043a\u0430 \u043f\u0440\u0430\u0446\u0456\u0432\u043d\u0438\u043a\u0430\n\n"
@@ -1662,6 +1675,7 @@ def format_employee_card(emp, perf_rows):
         f"\u0428\u0430\u0444\u043a\u0430: {emp['locker'] or '-'}\n"
         f"\u041d\u0456\u0436: {'\u0454' if knife_has(emp['knife']) else '\u043d\u0435\u043c\u0430\u0454'}\n"
         f"\u0412\u0437\u0443\u0442\u0442\u044f: {shoe_display(emp)}\n"
+        f"{housing_line}"
         f"\u0421\u0442\u0430\u0442\u0443\u0441: {emp['status'] or 'active'}\n\n"
         "\U0001f4ca \u041f\u0440\u043e\u0434\u0443\u043a\u0442\u0438\u0432\u043d\u0456\u0441\u0442\u044c:\n"
         f"\u041e\u0441\u0442\u0430\u043d\u043d\u044f: {(last['date'] + ' \u2014 ' + fmt_percent(last['percent']) + '%') if last else '-'}\n"
@@ -2031,6 +2045,31 @@ async def employee_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, reply_markup=kb)
         return
 
+    if action in ("housing", "housing_set"):
+        sap = parts[2] if len(parts) > 2 else ""
+        page = parts[3] if len(parts) > 3 and parts[3].isdigit() else "0"
+        emp = _employee_by_sap(sap) if employee_identity.valid_sap(sap) else None
+        if not emp:
+            return await query.edit_message_text("Не знайдено однієї картки з цим SAP.")
+        note = ""
+        if action == "housing_set":
+            code = parts[4] if len(parts) == 5 else ""
+            try:
+                chosen = housing.set_choice(HOUSING_FILE, WRITE_LOCK, _write_json, emp, code)
+            except (OSError, ValueError):
+                return await query.message.reply_text("Не вдалося змінити житло. Дані не підтверджено.")
+            note = f"✅ Збережено: {chosen}\n"
+        buttons = [[InlineKeyboardButton(value, callback_data=f"emp:housing_set:{sap}:{page}:{key}")]
+                   for key, value in housing.CHOICES.items()]
+        buttons.extend([
+            [InlineKeyboardButton("Не вказано", callback_data=f"emp:housing_set:{sap}:{page}:x")],
+            [InlineKeyboardButton("⬅️ До картки", callback_data=f"emp:card:{sap}:{page}")],
+        ])
+        body = f"{note}🏠 Проживання · {emp['surname']}\nЗараз: {_housing_label(emp)}"
+        if query.message.text != body or query.message.reply_markup != InlineKeyboardMarkup(buttons):
+            await query.edit_message_text(body, reply_markup=InlineKeyboardMarkup(buttons))
+        return
+
     if action == "role":
         sap = parts[2] if len(parts) > 2 else ""
         page = parts[3] if len(parts) > 3 else "0"
@@ -2048,10 +2087,11 @@ async def employee_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton(
                 "\U0001f690 \u0417\u043d\u044f\u0442\u0438 \u0440\u043e\u043b\u044c \u0432\u043e\u0434\u0456\u044f" if enabled else "\U0001f690 \u041f\u0440\u0438\u0437\u043d\u0430\u0447\u0438\u0442\u0438 \u0432\u043e\u0434\u0456\u0454\u043c",
                 callback_data=f"emp:role:{sap}:{page}:{0 if enabled else 1}")],
+            [_housing_button(sap, page)],
             [InlineKeyboardButton("\u2b05\ufe0f \u0414\u043e \u0441\u043f\u0438\u0441\u043a\u0443", callback_data=f"emp:page:{page}")],
         ]
         await query.edit_message_text(
-            format_employee_card(emp, read_perf(force=True)) + f"\n\n\U0001f690 \u0420\u043e\u043b\u044c: {status}",
+            format_employee_card(emp, read_perf(force=True), include_housing=True) + f"\n\n\U0001f690 \u0420\u043e\u043b\u044c: {status}",
             reply_markup=InlineKeyboardMarkup(buttons))
         return
 
@@ -2069,11 +2109,13 @@ async def employee_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             buttons.append([InlineKeyboardButton(
                 "\U0001f690 \u0417\u043d\u044f\u0442\u0438 \u0440\u043e\u043b\u044c \u0432\u043e\u0434\u0456\u044f" if driver else "\U0001f690 \u041f\u0440\u0438\u0437\u043d\u0430\u0447\u0438\u0442\u0438 \u0432\u043e\u0434\u0456\u0454\u043c",
                 callback_data=f"emp:role:{sap}:{page}:{0 if driver else 1}")])
+        if employee_identity.valid_sap(sap):
+            buttons.append([_housing_button(sap, page)])
         buttons.append([InlineKeyboardButton("\u2b05\ufe0f \u0414\u043e \u0441\u043f\u0438\u0441\u043a\u0443", callback_data=f"emp:page:{page}")])
         kb = InlineKeyboardMarkup(buttons)
         status = "\u041f\u0440\u0430\u0446\u0456\u0432\u043d\u0438\u043a + \u0432\u043e\u0434\u0456\u0439" if sap in _driver_saps() else "\u041f\u0440\u0430\u0446\u0456\u0432\u043d\u0438\u043a"
         await query.edit_message_text(
-            format_employee_card(emp, read_perf(force=True)) + f"\n\n\U0001f690 \u0420\u043e\u043b\u044c: {status}",
+            format_employee_card(emp, read_perf(force=True), include_housing=True) + f"\n\n\U0001f690 \u0420\u043e\u043b\u044c: {status}",
             reply_markup=kb)
         return
 
@@ -4019,6 +4061,7 @@ from telegram import InlineKeyboardMarkup, InlineKeyboardButton
 ROLE_FILE = os.path.join(DATA_DIR, "workpuls_drivers.json")
 SAP_ROLE_FILE = os.path.join(DATA_DIR, "workpuls_driver_sap_roles.json")
 REQUESTS_FILE = os.path.join(DATA_DIR, "workpuls_requests.jsonl")
+HOUSING_FILE = os.path.join(DATA_DIR, "workpuls_housing.json")
 EMPLOYEE_LINKS_FILE = os.path.join(DATA_DIR, "workpuls_employee_links.json")
 JOURNAL_DESTINATIONS_FILE = os.path.join(DATA_DIR, "workpuls_journal_destinations.json")
 DAYOFF_JOURNAL = days_off.Journal(REQUESTS_FILE, WRITE_LOCK)
@@ -4421,6 +4464,13 @@ async def cmd_unlinkemployee(update, context):
 
 def _personal_sap(context): return context.user_data.get("wp_sap")
 
+async def cmd_housing_report(update, context):
+    return await housing.report(
+        update, context, admin=is_admin(update), destinations=_journal_destinations,
+        read_rows=lambda: housing.rows_for_report(read_employees(), housing.read(HOUSING_FILE)),
+        report_day=datetime.now(days_off.WARSAW).date())
+
+
 async def cmd_dayoff_journal(update, context):
     if not update.effective_chat or update.effective_chat.type != "private" or not is_admin(update):
         return
@@ -4656,9 +4706,13 @@ async def _show_personal(update,context,action,sap):
         context.user_data.pop("wp_sap",None)
         await update.effective_message.reply_text("SAP \u043d\u0435 \u0437\u043d\u0430\u0439\u0434\u0435\u043d\u043e. \u0412\u0456\u0434\u043a\u0440\u0438\u0439\u0442\u0435 \u043c\u0435\u043d\u044e \u0456 \u0432\u0432\u0435\u0434\u0456\u0442\u044c \u043d\u043e\u043c\u0435\u0440 \u0437\u043d\u043e\u0432\u0443.")
         return
-    if action=="card": body=format_employee_card(emp,read_perf())
-    elif action=="performance": body=format_employee_card(emp,read_perf())
-    else: return
+    if action not in ("card", "performance"): return
+    try:
+        # Viewing another SAP via the legacy menu does not expose housing.
+        own_card = employee_identity.read_links(EMPLOYEE_LINKS_FILE).get(str(update.effective_user.id)) == sap
+    except (OSError, ValueError):
+        own_card = False
+    body = format_employee_card(emp, read_perf(), include_housing=own_card)
     await update.effective_message.reply_text(body,reply_markup=_employee_kb(context,is_driver(update, context),is_admin(update),update))
 
 async def guarded_admin(handler,update,context):
@@ -4733,6 +4787,8 @@ def main():
     app.add_handler(CommandHandler("driver", cmd_driver_admin))
     app.add_handler(CommandHandler("driverreport", cmd_driverreport))
     app.add_handler(CommandHandler("dayoffjournal", cmd_dayoff_journal))
+    app.add_handler(CommandHandler("housingreport", cmd_housing_report))
+    app.add_handler(CallbackQueryHandler(cmd_housing_report, pattern=r"^wphr:[a-f0-9]{16}$"))
     app.add_handler(CommandHandler("bindjournal", cmd_bindjournal))
     app.add_handler(CallbackQueryHandler(trip_report_callback, pattern=driver_journal.CALLBACK_PATTERN))
     app.add_handler(CallbackQueryHandler(dayoff_journal_callback, pattern=r"^wpdo:"))
